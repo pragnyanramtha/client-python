@@ -283,15 +283,9 @@ class PayloadEncoder:
 
         encoding_metadata: dict[str, str] = {}
 
-        if self.offloading_config is not None:
-            data, offloaded = await self._handle_offloading(data, context)
-            if offloaded:
-                encoding_options.append(EncodedPayloadOptions.OFFLOADED)
-
         if (
             self.encryption_config is not None
             and self.encryption_config.mode == PayloadEncryptionMode.PARTIAL
-            and EncodedPayloadOptions.OFFLOADED not in encoding_options
         ):
             data, partially_encrypted = await self._partially_encrypt_fields(data)
             if partially_encrypted:
@@ -301,6 +295,11 @@ class PayloadEncoder:
         if compressed:
             encoding_options.append(EncodedPayloadOptions.COMPRESSED)
             encoding_metadata.update(self._compression_metadata())
+
+        if self.offloading_config is not None:
+            data, offloaded = await self._handle_offloading(data, context)
+            if offloaded:
+                encoding_options.append(EncodedPayloadOptions.OFFLOADED)
 
         if (
             self.encryption_config is not None
