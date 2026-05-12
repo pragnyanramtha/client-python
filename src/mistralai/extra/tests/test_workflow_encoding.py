@@ -1,5 +1,6 @@
 """Tests for workflow encoding configuration lifecycle."""
 
+import asyncio
 import gc
 
 import pytest
@@ -29,7 +30,9 @@ def encryption_config() -> WorkflowEncodingConfig:
     )
 
 
-def test_payload_encoder_cleanup_on_client_gc(encryption_config: WorkflowEncodingConfig):
+def test_payload_encoder_cleanup_on_client_gc(
+    encryption_config: WorkflowEncodingConfig,
+):
     """Test that PayloadEncoder is cleaned up when client is garbage collected."""
     initial_config_count = len(_workflow_configs)
 
@@ -56,7 +59,9 @@ def test_payload_encoder_cleanup_on_client_gc(encryption_config: WorkflowEncodin
     assert len(_workflow_configs) == initial_config_count
 
 
-def test_multiple_clients_independent_configs(encryption_config: WorkflowEncodingConfig):
+def test_multiple_clients_independent_configs(
+    encryption_config: WorkflowEncodingConfig,
+):
     """Test that multiple clients have independent configs."""
     initial_config_count = len(_workflow_configs)
 
@@ -132,3 +137,39 @@ def test_reconfigure_same_client(encryption_config: WorkflowEncodingConfig):
     del client
     gc.collect()
     assert config_id not in _workflow_configs
+
+
+def test_payload_encoder_compresses_network_inputs():
+    from mistralai.extra.workflows import (
+        PayloadCompressionConfig,
+        ZstdCompressionConfig,
+    )
+    from mistralai.extra.workflows.encoding.models import (
+        EncodedPayloadOptions,
+        WorkflowContext,
+    )
+    from mistralai.extra.workflows.encoding.payload_encoder import PayloadEncoder
+
+    config = WorkflowEncodingConfig(
+        payload_compression=PayloadCompressionConfig(
+            min_size_bytes=1, algorithm_config=ZstdCompressionConfig(level=3)
+        )
+    )
+    encoder = PayloadEncoder(encoding_config=config)
+    payload = {"data": "x" * 20_000}
+
+    encoded = asyncio.run(
+        encoder.encode_network_input(
+            payload, WorkflowContext(namespace="test", execution_id="exec")
+        )
+    )
+
+    assert EncodedPayloadOptions.COMPRESSED in encoded.encoding_options
+    assert encoded.encoding_metadata == {
+        "compression_config": '{"algorithm":"zstd","level":3}'
+    }
+
+    decoded = asyncio.run(
+        encoder.decode_network_result(encoded.model_dump(mode="json"))
+    )
+    assert decoded == payload

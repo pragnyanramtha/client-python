@@ -30,6 +30,11 @@ from mistralai.extra.workflows.encoding.config import (
     PayloadOffloadingConfig,
     WorkflowEncodingConfig,
 )
+from mistralai.extra.workflows.encoding.payload_compressor import (
+    COMPRESSION_CONFIG_METADATA_KEY,
+    build_compressor,
+    decompress_by_metadata,
+)
 from .storage.blob_storage import get_blob_storage, BlobNotFoundError
 from mistralai.extra.workflows.encoding.models import (
     EncodedPayloadOptions,
@@ -78,6 +83,8 @@ class PayloadEncoder:
                 "Blob storage config is not set for workflow payload encoding"
             )
 
+        self.compression_config = encoding_config.payload_compression
+        self.compressor = build_compressor(self.compression_config)
         self.encryption_config = encoding_config.payload_encryption
         if self.encryption_config is not None:
             if not _HAS_CRYPTO:
@@ -151,7 +158,10 @@ class PayloadEncoder:
     async def _handle_offloading(
         self, data: bytes, context: Optional[WorkflowContext]
     ) -> tuple[bytes, bool]:
-        if self.offloading_config is None or self.offloading_config.storage_config is None:
+        if (
+            self.offloading_config is None
+            or self.offloading_config.storage_config is None
+        ):
             raise WorkflowPayloadOffloadingException(
                 "You must configure payload offloading storage"
             )
@@ -228,17 +238,50 @@ class PayloadEncoder:
 
         return json.dumps(obj).encode(), len(encrypted_fields) > 0
 
+    def _compress(self, data: bytes) -> tuple[bytes, bool]:
+        if (
+            self.compression_config is None
+            or not self.compression_config.enabled
+            or len(data) < self.compression_config.min_size_bytes
+        ):
+            return data, False
+        assert self.compressor is not None, (
+            "Compression enabled in config but no compressor was built"
+        )
+        compressed = self.compressor.compress(data)
+        if len(compressed) >= len(data):
+            return data, False
+        return compressed, True
+
+    def _decompress(self, data: bytes, encoding_metadata: dict[str, str]) -> bytes:
+        return decompress_by_metadata(data, encoding_metadata)
+
+    def _compression_metadata(self) -> dict[str, str]:
+        assert self.compressor is not None, (
+            "Compression enabled in config but no compressor was built"
+        )
+        return {COMPRESSION_CONFIG_METADATA_KEY: self.compressor.serialize_config()}
+
     async def encode_payload_content(
-        self, data: Union[bytes, str], context: Optional[WorkflowContext]
-    ) -> tuple[bytes, list[EncodedPayloadOptions]]:
+        self,
+        data: Union[bytes, str],
+        context: Optional[WorkflowContext],
+        include_encoding_metadata: bool = False,
+    ) -> (
+        tuple[bytes, list[EncodedPayloadOptions]]
+        | tuple[bytes, list[EncodedPayloadOptions], dict[str, str]]
+    ):
         """Handle payload encoding:
         - Payload offloading (if context provided)
         - Encryption
+        - Compression
         """
         if isinstance(data, str):
             data = data.encode()
 
         encoding_options = []
+
+        encoding_metadata: dict[str, str] = {}
 
         if self.offloading_config is not None:
             data, offloaded = await self._handle_offloading(data, context)
@@ -247,25 +290,38 @@ class PayloadEncoder:
 
         if (
             self.encryption_config is not None
-            and self.encryption_config.mode == PayloadEncryptionMode.FULL
-        ):
-            data = self._encrypt(data)
-            encoding_options.append(EncodedPayloadOptions.ENCRYPTED)
-        elif (
-            self.encryption_config is not None
             and self.encryption_config.mode == PayloadEncryptionMode.PARTIAL
             and EncodedPayloadOptions.OFFLOADED not in encoding_options
         ):
-            # Do not partially encrypt offloaded payload (fields not in the payload anymore)
             data, partially_encrypted = await self._partially_encrypt_fields(data)
             if partially_encrypted:
                 encoding_options.append(EncodedPayloadOptions.PARTIALLY_ENCRYPTED)
 
+        data, compressed = self._compress(data)
+        if compressed:
+            encoding_options.append(EncodedPayloadOptions.COMPRESSED)
+            encoding_metadata.update(self._compression_metadata())
+
+        if (
+            self.encryption_config is not None
+            and self.encryption_config.mode == PayloadEncryptionMode.FULL
+        ):
+            data = self._encrypt(data)
+            encoding_options.append(EncodedPayloadOptions.ENCRYPTED)
+
+        if include_encoding_metadata:
+            return data, encoding_options, encoding_metadata
         return data, encoding_options
 
     async def encode_event_payload_content(
-        self, data: Union[bytes, str], force_full_encryption: bool = False
-    ) -> tuple[bytes, list[EncodedPayloadOptions]]:
+        self,
+        data: Union[bytes, str],
+        force_full_encryption: bool = False,
+        include_encoding_metadata: bool = False,
+    ) -> (
+        tuple[bytes, list[EncodedPayloadOptions]]
+        | tuple[bytes, list[EncodedPayloadOptions], dict[str, str]]
+    ):
         """Encrypt event payload content.
 
         Unlike encode_payload_content, this only handles encryption (no offloading).
@@ -278,29 +334,49 @@ class PayloadEncoder:
         if isinstance(data, str):
             data = data.encode()
 
-        if self.encryption_config is None:
-            return data, []
+        encoding_options = []
+        encoding_metadata: dict[str, str] = {}
 
-        if force_full_encryption or self.encryption_config.mode == PayloadEncryptionMode.FULL:
-            encrypted_data = self._encrypt(data)
-            return encrypted_data, [EncodedPayloadOptions.ENCRYPTED]
+        if (
+            not force_full_encryption
+            and self.encryption_config is not None
+            and self.encryption_config.mode == PayloadEncryptionMode.PARTIAL
+        ):
+            data, partially_encrypted = await self._partially_encrypt_fields(data)
+            if partially_encrypted:
+                encoding_options.append(EncodedPayloadOptions.PARTIALLY_ENCRYPTED)
 
-        # Partial encryption mode
-        data, partially_encrypted = await self._partially_encrypt_fields(data)
-        if partially_encrypted:
-            return data, [EncodedPayloadOptions.PARTIALLY_ENCRYPTED]
+        data, compressed = self._compress(data)
+        if compressed:
+            encoding_options.append(EncodedPayloadOptions.COMPRESSED)
+            encoding_metadata.update(self._compression_metadata())
 
-        return data, []
+        if self.encryption_config is not None and (
+            force_full_encryption
+            or self.encryption_config.mode == PayloadEncryptionMode.FULL
+        ):
+            data = self._encrypt(data)
+            encoding_options.append(EncodedPayloadOptions.ENCRYPTED)
+
+        if include_encoding_metadata:
+            return data, encoding_options, encoding_metadata
+        return data, encoding_options
 
     async def decode_payload_content(
-        self, data: bytes, encoding_options: List[EncodedPayloadOptions]
+        self,
+        data: bytes,
+        encoding_options: List[EncodedPayloadOptions],
+        encoding_metadata: dict[str, str] | None = None,
     ) -> bytes:
         # Decode in the reverse order of encoding
+        encoding_metadata = encoding_metadata or {}
         for option in reversed(encoding_options):
             if option == EncodedPayloadOptions.ENCRYPTED:
                 data = self._decrypt(data)
             elif option == EncodedPayloadOptions.PARTIALLY_ENCRYPTED:
                 data, _ = await self._partially_decrypt_fields(data)
+            elif option == EncodedPayloadOptions.COMPRESSED:
+                data = self._decompress(data, encoding_metadata)
             elif option == EncodedPayloadOptions.OFFLOADED:
                 if (
                     self.offloading_config is None
@@ -340,7 +416,10 @@ class PayloadEncoder:
 
         encoding_options = [EncodedPayloadOptions(opt) for opt in encoding_options_strs]
         encrypted_bytes = base64.b64decode(payload_data["value"])
-        decrypted_bytes = await self.decode_payload_content(encrypted_bytes, encoding_options)
+        encoding_metadata = payload_data.get("encoding_metadata", {})
+        decrypted_bytes = await self.decode_payload_content(
+            encrypted_bytes, encoding_options, encoding_metadata
+        )
         decrypted_value = json.loads(decrypted_bytes)
 
         return {
@@ -355,10 +434,16 @@ class PayloadEncoder:
         """This method MUST be called to format every payload send to Mistral Workflows control plane
         to ensure a proper encoding of the payload.
         """
-        encoded_data, encoding_options = await self.encode_payload_content(
-            to_json(data), context
+        (
+            encoded_data,
+            encoding_options,
+            encoding_metadata,
+        ) = await self.encode_payload_content(
+            to_json(data), context, include_encoding_metadata=True
         )
-        network_input = NetworkEncodedInput.from_data(encoded_data, encoding_options)
+        network_input = NetworkEncodedInput.from_data(
+            encoded_data, encoding_options, encoding_metadata
+        )
         return network_input
 
     async def decode_network_result(self, data: Any) -> Any:
@@ -374,6 +459,7 @@ class PayloadEncoder:
         byte_results = await self.decode_payload_content(
             network_encoded_payload.get_payload(),
             network_encoded_payload.encoding_options,
+            network_encoded_payload.encoding_metadata,
         )
         try:
             return from_json(byte_results)
