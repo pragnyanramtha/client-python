@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import urllib.parse
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union, overload
 
 from pydantic import BaseModel
 
@@ -262,6 +262,22 @@ class PayloadEncoder:
         )
         return {COMPRESSION_CONFIG_METADATA_KEY: self.compressor.serialize_config()}
 
+    @overload
+    async def encode_payload_content(
+        self,
+        data: Union[bytes, str],
+        context: Optional[WorkflowContext],
+        include_encoding_metadata: Literal[False] = False,
+    ) -> tuple[bytes, list[EncodedPayloadOptions]]: ...
+
+    @overload
+    async def encode_payload_content(
+        self,
+        data: Union[bytes, str],
+        context: Optional[WorkflowContext],
+        include_encoding_metadata: Literal[True],
+    ) -> tuple[bytes, list[EncodedPayloadOptions], dict[str, str]]: ...
+
     async def encode_payload_content(
         self,
         data: Union[bytes, str],
@@ -311,6 +327,22 @@ class PayloadEncoder:
         if include_encoding_metadata:
             return data, encoding_options, encoding_metadata
         return data, encoding_options
+
+    @overload
+    async def encode_event_payload_content(
+        self,
+        data: Union[bytes, str],
+        force_full_encryption: bool = False,
+        include_encoding_metadata: Literal[False] = False,
+    ) -> tuple[bytes, list[EncodedPayloadOptions]]: ...
+
+    @overload
+    async def encode_event_payload_content(
+        self,
+        data: Union[bytes, str],
+        force_full_encryption: bool = False,
+        include_encoding_metadata: Literal[True] = True,
+    ) -> tuple[bytes, list[EncodedPayloadOptions], dict[str, str]]: ...
 
     async def encode_event_payload_content(
         self,
