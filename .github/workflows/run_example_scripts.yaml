@@ -11,6 +11,7 @@ on:
 jobs:
   run_examples:
     runs-on: ubuntu-latest
+    environment: public-sdk
     strategy:
       fail-fast: false
       matrix:
