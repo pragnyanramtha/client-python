@@ -1675,7 +1675,7 @@ class TestOtelTracing(unittest.TestCase):
                 ),
             )
 
-        results = asyncio.get_event_loop().run_until_complete(_run())
+        results = asyncio.run(_run())
 
         # Both calls must succeed
         self.assertEqual(len(results), 2)
